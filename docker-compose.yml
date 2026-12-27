@@ -1,0 +1,23 @@
+# docker compose up --build   ->  API on :8000, Ollama on :11434, Prometheus on :9090
+services:
+  api:
+    build: .
+    ports: ["8000:8000"]
+    environment:
+      LLM_BASE_URL: http://ollama:11434/v1
+      LLM_MODEL: ${LLM_MODEL:-qwen3.5:4b}
+      LLM_REASONING_EFFORT: ${LLM_REASONING_EFFORT:-none}
+      INDEX_DIR: /srv/index
+      API_KEYS: ${API_KEYS:-}
+    volumes: ["./index:/srv/index"]
+    depends_on: [ollama]
+  ollama:
+    image: ollama/ollama:latest
+    ports: ["11434:11434"]
+    volumes: ["ollama:/root/.ollama"]
+  prometheus:
+    image: prom/prometheus:latest
+    ports: ["9090:9090"]
+    volumes: ["./ops/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+volumes:
+  ollama: {}

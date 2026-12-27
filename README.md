@@ -1,187 +1,91 @@
-# RAG-Based AI Assistant with Agent-Like Workflows
+# RAG Assistant v2: a production-style LLM service over your documents
 
-A document question-answering system that grounds LLM answers in retrieved source context rather than relying on the model's general knowledge. Built with LangChain, ChromaDB, and OpenAI.
+[![ci](https://github.com/sn77mrk/rag-assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/sn77mrk/rag-assistant/actions/workflows/ci.yml)
 
-## What it does
+Grounded question answering and a **tool-calling agent** over uploaded documents, built as a service: hybrid retrieval with a cross-encoder reranker, an abstention gate calibrated on data, citations that are checked, an async FastAPI API with streaming, auth, rate limiting, caching, Prometheus metrics, structured logs, Docker, CI, and an evaluation + load-test harness that produces a report.
 
-- Ingests documents (PDF, TXT, DOCX) into a persistent vector database
-- Answers questions using semantic retrieval + LLM generation
-- Supports multi-step agent-like workflows: QA, research/summarization, cross-document comparison, and structured extraction
-- Exposes everything through a FastAPI REST API
-- Includes evaluation of retrieval quality, answer grounding, and hallucination risk
+> v1 (LangChain prototype with five fixed workflows) is tagged `v1`. v2 rewrites the internals without LangChain so every step is explicit, measured and tested.
+
+```bash
+bash run_all_mac.sh          # tests -> Ollama model -> evaluation on SQuAD -> load test -> results/REPORT.md
+QUICK=1 bash run_all_mac.sh  # smaller samples
+```
+
+**Status:** the code, 34 tests and an offline run of the whole evaluation (synthetic data, no neural models) pass in CI. The run with real models on SQuAD has **not been done yet**, so there are no quality numbers here; `run_all_mac.sh` writes them to `results/REPORT.md`.
 
 ## Architecture
 
 ```
-User Question
-     │
-     ▼
-[FastAPI Layer]
-     │
-     ▼
-[RAG Workflow]
-  ├── SearchTool  →  ChromaDB (semantic similarity search)
-  │                       │
-  │                  [Embeddings]
-  │             sentence-transformers / OpenAI
-  │
-  ├── AnswerTool  →  OpenAI GPT-4o-mini (grounded generation)
-  ├── SummarizeTool
-  ├── CompareTool
-  └── ExtractTool
-     │
-     ▼
-[Evaluation Layer]
-  Retrieval relevance · Answer grounding · Hallucination risk
+            upload (PDF / DOCX / TXT / MD)                       question
+                      |                                              |
+        loaders -> clean -> chunker (char offsets)          FastAPI (auth, rate limit, request id, metrics)
+                      |                                              |
+        +-------------+--------------+                 cache hit? --+-- yes -> cached answer
+        |                            |                               | no
+   BM25 inverted index    sentence embeddings (NumPy)      hybrid retrieval: BM25 + dense -> Reciprocal Rank Fusion
+        +-------------+--------------+                               |
+              copy-on-write index (persisted)           cross-encoder rerank -> drop injected chunks
+                                                                     |
+                                                 top score < calibrated threshold? -> abstain (no LLM call)
+                                                                     |
+                                               LLM (any OpenAI-compatible API: Ollama, vLLM, Groq, OpenAI)
+                                                                     |
+                                               answer with [n] citations -> citations validated
 ```
 
-### Ingestion pipeline
+The **agent** (`POST /v1/agent`) gets the same retrieval as tools and decides itself what to call:
+`search_documents`, `read_chunk`, `list_documents`, `calculator` (safe AST arithmetic). Arguments are validated against the JSON schemas, tool errors go back to the model so it can recover, a step limit stops loops, and a fallback parser handles small models that print the tool call as JSON text.
 
-```
-File (PDF/TXT/DOCX)
-    → DocumentLoader   (extract raw text per page)
-    → TextCleaner      (remove noise, normalize whitespace)
-    → Chunker          (split into 800-char overlapping chunks)
-    → Embedder         (all-MiniLM-L6-v2 or OpenAI)
-    → ChromaDB         (persist vectors to disk)
-```
+## API
 
-## Tech stack
+| Method | Path | What |
+| --- | --- | --- |
+| POST | `/v1/documents` | upload a file (415 for unsupported types, 413 above the size limit) |
+| GET / DELETE | `/v1/documents[/{id}]` | list / delete documents |
+| POST | `/v1/search` | retrieval only (`mode`: bm25, dense, hybrid; `rerank`) |
+| POST | `/v1/ask` | grounded answer with citations (cached) |
+| POST | `/v1/ask/stream` | the same, streamed as Server-Sent Events |
+| POST | `/v1/agent` | tool-calling agent with a full step trace |
+| GET | `/health`, `/ready`, `/metrics` | liveness, readiness, Prometheus metrics |
 
-| Layer | Technology |
-|-------|-----------|
-| LLM | OpenAI GPT-4o-mini |
-| Embeddings | sentence-transformers `all-MiniLM-L6-v2` (default, free) or OpenAI |
-| Vector DB | ChromaDB (local persistence) |
-| RAG framework | LangChain |
-| API | FastAPI + Uvicorn |
-| Document parsing | pdfplumber, python-docx |
-| Testing | pytest |
+Interactive docs at `/docs` after `uvicorn app.main:app --port 8000`.
 
-## Setup
+## Engineering decisions
 
-```bash
-# Clone and enter directory
-cd rag-assistant
-
-# Create virtual environment
-python -m venv venv
-source venv/bin/activate  # Windows: venv\Scripts\activate
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Configure environment
-cp .env.example .env
-# Edit .env and add your OPENAI_API_KEY
-
-# Run the API
-uvicorn main:app --reload
-```
-
-The API will be available at `http://localhost:8000`.  
-Interactive docs: `http://localhost:8000/docs`
-
-## API endpoints
-
-### Ingest a document
-```bash
-curl -X POST http://localhost:8000/api/v1/ingest \
-  -H "Content-Type: application/json" \
-  -d '{"path": "data/sample_docs/company_policy.txt"}'
-```
-
-### Upload a file directly
-```bash
-curl -X POST http://localhost:8000/api/v1/ingest/upload \
-  -F "file=@document.pdf"
-```
-
-### Ask a question
-```bash
-curl -X POST http://localhost:8000/api/v1/ask \
-  -H "Content-Type: application/json" \
-  -d '{"question": "What is the refund window?", "workflow": "ask"}'
-```
-
-### Research / summarize
-```bash
-curl -X POST http://localhost:8000/api/v1/ask \
-  -H "Content-Type: application/json" \
-  -d '{"question": "shipping options", "workflow": "research"}'
-```
-
-### Compare two documents
-```bash
-curl -X POST http://localhost:8000/api/v1/compare \
-  -H "Content-Type: application/json" \
-  -d '{
-    "question": "refund policy",
-    "source_a": "data/sample_docs/company_policy.txt",
-    "source_b": "data/sample_docs/competitor_policy.txt"
-  }'
-```
-
-### Extract structured data
-```bash
-curl -X POST http://localhost:8000/api/v1/extract \
-  -H "Content-Type: application/json" \
-  -d '{"fields": ["refund_window", "shipping_cost", "support_hours"]}'
-```
-
-### Evaluate an answer
-```bash
-curl -X POST http://localhost:8000/api/v1/evaluate \
-  -H "Content-Type: application/json" \
-  -d '{"query": "refund policy", "answer": "Returns accepted in 30 days."}'
-```
-
-## Workflow types
-
-| Workflow | Steps | Use case |
-|----------|-------|----------|
-| `ask` | retrieve → answer | Standard question answering |
-| `research` | retrieve (k=8) → summarize | Broad topic overview |
-| `deep_answer` | retrieve with scores → filter → answer | High-precision QA with relevance check |
-| `compare` | retrieve from A + B → compare | Cross-document analysis |
-| `extract` | retrieve → structured JSON | Data extraction |
+- **Hybrid retrieval + reranking.** BM25 catches exact names and numbers, embeddings catch paraphrases; Reciprocal Rank Fusion merges the two candidate lists without having to calibrate their scores, and a cross-encoder reorders the top candidates. The evaluation measures each piece separately.
+- **Abstention before generation.** The top reranker score is calibrated on answerable vs not-in-the-collection questions (ROC-AUC and the threshold in the report). Below the threshold the service answers "I don't know based on the provided documents" without spending an LLM call.
+- **Checked citations.** The model cites `[n]`; the service maps them to chunk ids and reports invalid ones. The evaluation checks that the cited chunk really contains the answer.
+- **Concurrency.** Retrieval is CPU-bound, so it runs in a thread pool and never blocks the event loop. The index is copy-on-write: uploads build new structures and swap them in, so searches read a consistent snapshot without holding a lock (there is a test that searches while documents are added and deleted).
+- **Resilience.** One pooled HTTP client, timeouts, retries with exponential backoff and jitter on 429 / 5xx / network errors, no retries on other 4xx, 503 to the client when the model is down, streaming errors sent as an SSE event.
+- **Security.** API keys, per-key token-bucket rate limit, upload size and type limits, retrieved text treated as data (prompt-injection patterns are filtered out of the context and counted), no `eval` anywhere.
+- **Observability.** Prometheus histograms for HTTP, retrieval and LLM latency, token counters, cache hits, abstentions, tool calls by status, injection flags; JSON logs carrying a request id that is also returned in `x-request-id`.
 
 ## Evaluation
 
-The system evaluates every answer across four dimensions:
+`eval/run_all.py` uses the SQuAD v1.1 validation set as a document collection: each Wikipedia article is one document, so chunking matters, and the exact character position of every answer tells which chunk a retriever must find. Four articles are kept out of the index; their questions test abstention.
 
-- **Retrieval relevance** — are retrieved chunks relevant to the query?
-- **Answer grounding** — is the answer supported by context (not hallucinated)?
-- **Hallucination risk** — classified as low / medium / high
-- **Context coverage** — does the knowledge base have enough info?
+1. **Retrieval:** Recall@1/5/10 and MRR@10 for BM25, dense, hybrid, each with and without the reranker, plus chunk sizes 400 / 800 / 1200, with latency.
+2. **Abstention gate:** score distributions, ROC-AUC, threshold (chosen on questions that step 3 does not use).
+3. **Answers** with the local LLM: v1-style dense RAG vs v2 (hybrid + reranker + gate) vs the agent: accuracy, token F1, citation accuracy, abstention when it should and should not, latency p50 / p95, tokens and tool calls per question.
+4. **Load test** against the running server: requests/s and p50 / p95 / p99 latency at concurrency 1, 8, 32, with and without reranking, and for cached answers.
 
-Heuristic evaluation (no API cost) runs by default. Set `use_llm=true` for LLM-assisted scoring.
+## Layout
 
-## Running tests
-
-```bash
-# Run all tests (no API key needed — LLM calls are mocked)
-pytest tests/ -v
-
-# Run only ingestion tests
-pytest tests/test_ingestion.py -v
+```
+app/main.py              app factory, lifespan, middleware (request id, timing, metrics, logs)
+app/api/                 routes, request schemas, auth + rate limit dependency
+app/ingest/              loaders (PDF / DOCX / TXT), chunker with character offsets
+app/retrieval/           BM25, embedders / rerankers, copy-on-write hybrid index
+app/llm/client.py        async OpenAI-compatible client: retries, streaming, tool calls
+app/rag.py               grounded answers, abstention, citation checking
+app/agent/               tools with JSON schemas, tool-calling loop
+app/core/                cache, rate limiter, prompt-injection guard, JSON logging, metrics
+eval/                    data, metrics, evaluation + load test, report
+tests/                   unit, API and concurrency tests (no model or network needed) + an offline fake LLM server
+.github/workflows/ci.yml tests + offline evaluation smoke run
+Dockerfile, docker-compose.yml, ops/prometheus.yml
 ```
 
-## Design decisions and experiments
+## Limits
 
-**Chunk size (800 chars, 100 overlap)**: Experimentally chosen. Smaller chunks (400) improved retrieval precision but lost context. Larger chunks (1200) improved context but reduced search accuracy. 800 was the best tradeoff for the tested documents.
-
-**sentence-transformers as default embedder**: `all-MiniLM-L6-v2` gives good semantic similarity without API cost. OpenAI `text-embedding-3-small` is available via config for higher quality.
-
-**Temperature=0 for generation**: Factual grounding requires deterministic output. Creative temperature increases hallucination risk in RAG systems.
-
-**MMR retrieval**: Maximum Marginal Relevance is available as an alternative to plain similarity search. It reduces chunk redundancy when multiple similar passages exist in the document.
-
-**Explicit workflow steps**: Each workflow logs its steps (search → filter → answer) for traceability. This makes debugging retrieval failures easier than black-box chains.
-
-## Limitations
-
-- No streaming response support (single synchronous call per query)
-- ChromaDB is not suited for large-scale production (use Pinecone or Weaviate for >1M chunks)
-- Heuristic evaluation is approximate — LLM-assisted evaluation is more accurate but costs tokens
-- Multi-turn conversation (chat history) not implemented
+Exact NumPy search and a pure-Python BM25 are fine for thousands to tens of thousands of chunks; beyond that the index would move to a vector database (Qdrant / pgvector) and a BM25 engine. The answer cache and rate limiter are per process; with several workers they would move to Redis.
