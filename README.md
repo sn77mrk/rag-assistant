@@ -4,7 +4,7 @@
 
 Grounded question answering and a **tool-calling agent** over uploaded documents, built as a service: hybrid retrieval with a cross-encoder reranker, an abstention gate calibrated on data, citations that are checked, an async FastAPI API with streaming, auth, rate limiting, caching, Prometheus metrics, structured logs, Docker, CI, and an evaluation + load-test harness that produces a report.
 
-> v1 (LangChain prototype with five fixed workflows) is tagged `v1`. v2 rewrites the internals without LangChain so every step is explicit, measured and tested.
+> v1 (LangChain prototype with five fixed workflows) is in the history: [commit 80fe6cc](https://github.com/sn77mrk/rag-assistant/tree/80fe6cc). v2 rewrites the internals without LangChain so every step is explicit, measured and tested.
 
 ```bash
 bash run_all_mac.sh          # tests -> Ollama model -> evaluation on SQuAD -> load test -> results/REPORT.md
